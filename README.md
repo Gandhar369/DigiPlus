@@ -11,7 +11,8 @@ Needs Python 3.9 or newer. Nothing to install.
 1. Put `kpi_5min.csv`, `cells.csv` and `maintenance.csv` in `data/`.
 2. `python3 pipeline.py --workers 4` writes `out/results.json`.
 3. `python3 server.py`, then open http://localhost:8000
-4. Tests: `python3 -m unittest`
+4. Late rows (change request): put `kpi_late.csv` in `data/`, run `python3 apply_late.py`, then restart `server.py`.
+5. Tests: `python3 -m unittest`
 
 API: `/api/summary`, `/api/incidents`, `/api/sleeping`, `/api/map`, `/api/timeseries`. Every JSON response carries `handover_ref`.
 
@@ -22,6 +23,22 @@ API: `/api/summary`, `/api/incidents`, `/api/sleeping`, `/api/map`, `/api/timese
 - A worker holds each interval until the newest timestamp is more than 2 hours past it (R2). Only then does it pick the highest `ingest_seq` as final and take counter differences, so late rows are handled in time order.
 - The parent merges incidents by site and checks them against maintenance windows.
 - `rules.py` holds R1 to R7. Maintenance times are converted from IST to UTC.
+
+## Change request
+
+**Late rows.** `pipeline.py` saves its clean readings, one file per site, in `out/state/`. `apply_late.py` reads only the files for the sites named in `kpi_late.csv`, runs the same rules on them with and without the late rows, and adjusts the saved totals by the difference. It does not read `kpi_5min.csv`.
+
+My first runs did not save this state, so I ran the full feed once more after the change request to create it.
+
+**Incidents now need 3 down intervals in a row** (`MIN_DOWN_INTERVALS` in `rules.py`).
+
+| | Before | After |
+|---|---|---|
+| Clean readings | 272,756 | 272,828 |
+| Total traffic, GB | 65,574.79 | 65,577.66 |
+| Unplanned incidents | 17 | 14 |
+
+The late file has 99 rows: 72 fill gaps and the other 27 repeat readings already held, settled by `ingest_seq`.
 
 ## Changing a rule
 
@@ -57,10 +74,10 @@ Limit: with 48 hours of data, only day 2 can be checked, against a single earlie
 
 | Workers | Rows per second |
 |---|---|
-| 1 | 195,412 |
-| 4 | 435,218 |
+| 1 | 176,532 |
+| 4 | 314,684 |
 
-Both give identical incidents, suspects and map. Timing runs from starting the workers to the merged result, without writing the JSON file.
+Both give identical incidents, suspects and map. Timing runs from starting the workers to the merged result, including saving the state, without writing the JSON file.
 
 ## What I cut
 
@@ -68,7 +85,7 @@ Both give identical incidents, suspects and map. Timing runs from starting the w
 - The console shows a finished run; it does not update while the feed is being read.
 - Workers keep each cell's full 48 hours in memory. A longer feed would need history older than 24 hours dropped.
 - One reader process.
-- Change request: not yet received.
+- `apply_late.py` applies one late file on top of the first run; it does not fold it into the saved state for a second one.
 
 ## AI use
 

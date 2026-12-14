@@ -8,8 +8,11 @@ import csv
 import json
 import multiprocessing as mp
 import os
+import pickle
 import queue
+import shutil
 import time
+from datetime import datetime, timezone
 
 import rules
 
@@ -19,8 +22,9 @@ BATCH_LINES = 2000
 class Worker:
     """State for one worker's share of the cells."""
 
-    def __init__(self, vendors):
+    def __init__(self, vendors, keep_rows=False):
         self.vendors = vendors          # cell -> vendor
+        self.kept = {} if keep_rows else None   # site -> clean rows, to save as state
         self.pending = {}               # ts -> {cell: (ingest_seq, fields)}, not yet final
         self.previous = {}              # cell -> last byte counter
         self.history = {}               # cell -> {ts: (bytes, users, attempts, avail)}
@@ -46,7 +50,11 @@ class Worker:
         """Process, in time order, every interval that can no longer change."""
         for ts in sorted(t for t in self.pending if t < before):
             slot = self.timeline.setdefault(ts, [0, 0.0, 0, 0])
-            for cell, (_, fields) in self.pending.pop(ts).items():
+            stamp = datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            for cell, (seq, fields) in self.pending.pop(ts).items():
+                if self.kept is not None:
+                    row = ",".join([str(seq), stamp, cell, *fields])
+                    self.kept.setdefault(cell.split("-")[0], []).append(row)
                 counter, prb, users, _drops, attempts, avail = fields
                 counter = int(counter)
                 carried = rules.volume(self.previous.get(cell), counter)
@@ -66,11 +74,10 @@ class Worker:
         self.finalised_before = max(self.finalised_before, before)
 
     def result(self):
-        runs, sleepers, grid = [], [], {}
+        down, sleepers, grid = {}, [], {}
         for cell, series in self.history.items():
             times = sorted(series)
-            down = [t for t in times if rules.is_down(series[t][3])]
-            runs += [(cell, a, b) for a, b in rules.down_runs(down)]
+            down[cell] = [t for t in times if rules.is_down(series[t][3])]
             codes = {t: ("D" if rules.is_down(series[t][3]) else "U") for t in times}
             suspect = find_sleeping(cell, series, times)
             if suspect:
@@ -78,8 +85,14 @@ class Worker:
                     codes[t] = "S"
                 sleepers.append(suspect)
             grid[cell] = codes
-        return {"stats": self.stats, "runs": runs, "sleepers": sleepers, "grid": grid,
+        return {"stats": self.stats, "down": down, "sleepers": sleepers, "grid": grid,
                 "timeline": self.timeline}
+
+    def save(self, state_dir):
+        """One file of clean rows per site, in the feed's own format."""
+        for site, rows in self.kept.items():
+            with open(os.path.join(state_dir, site + ".csv"), "w") as f:
+                f.write("\n".join(rows) + "\n")
 
 
 def find_sleeping(cell, series, times):
@@ -113,9 +126,9 @@ def find_sleeping(cell, series, times):
     }
 
 
-def run_worker(vendors, inbox, outbox):
+def run_worker(vendors, inbox, outbox, state_dir):
     try:
-        worker = Worker(vendors)
+        worker = Worker(vendors, keep_rows=state_dir is not None)
         while True:
             message = inbox.get()
             if message is None:
@@ -125,6 +138,8 @@ def run_worker(vendors, inbox, outbox):
                 worker.add(line)
             worker.finalise(newest - rules.MAX_LATE)
         worker.finalise(float("inf"))         # end of feed
+        if state_dir:
+            worker.save(state_dir)
         outbox.put(("ok", worker.result()))
     except Exception as error:                # tell the parent instead of hanging it
         outbox.put(("error", repr(error)))
@@ -150,7 +165,10 @@ def load_reference(data_dir):
     return cells, windows
 
 
-def run(data_dir, n_workers):
+def run(data_dir, n_workers, state_dir=None):
+    if state_dir:
+        shutil.rmtree(state_dir, ignore_errors=True)
+        os.makedirs(state_dir)
     cells, windows = load_reference(data_dir)
     vendors = {c: r["vendor"] for c, r in cells.items()}
     sites = sorted({r["site_id"] for r in cells.values()})
@@ -160,7 +178,7 @@ def run(data_dir, n_workers):
     started = time.perf_counter()
     outbox = mp.Queue()
     inboxes = [mp.Queue(maxsize=8) for _ in range(n_workers)]
-    workers = [mp.Process(target=run_worker, args=(vendors, q, outbox), daemon=True) for q in inboxes]
+    workers = [mp.Process(target=run_worker, args=(vendors, q, outbox, state_dir), daemon=True) for q in inboxes]
     for process in workers:
         process.start()
 
@@ -190,30 +208,48 @@ def run(data_dir, n_workers):
     for process in workers:
         process.join()
 
-    results = combine(parts, cells, windows)
+    part = merge(parts)
+    if state_dir:                                        # lets apply_late.py skip the feed
+        with open(os.path.join(state_dir, "totals.pkl"), "wb") as f:
+            pickle.dump(part, f)
+    results = combine(part, cells, windows)
     seconds = time.perf_counter() - started
     results["summary"].update(rows=rows, workers=n_workers, seconds=round(seconds, 2),
                               rows_per_second=round(rows / seconds))
     return results
 
 
-def combine(parts, cells, windows):
-    total = {k: sum(p["stats"][k] for p in parts) for k in parts[0]["stats"]}
-    incidents = rules.merge_by_site([r for p in parts for r in p["runs"]])
+def merge(parts):
+    """Add the workers' partial results together."""
+    merged = {"stats": {k: sum(p["stats"][k] for p in parts) for k in parts[0]["stats"]},
+              "down": {}, "grid": {}, "sleepers": [], "timeline": {}}
+    for part in parts:
+        merged["down"].update(part["down"])
+        merged["grid"].update(part["grid"])
+        merged["sleepers"] += part["sleepers"]
+        for t, values in part["timeline"].items():
+            total = merged["timeline"].setdefault(t, [0, 0.0, 0, 0])
+            merged["timeline"][t] = [a + b for a, b in zip(total, values)]
+    return merged
+
+
+def combine(part, cells, windows):
+    total = part["stats"]
+    incidents = rules.merge_by_site([(cell, a, b) for cell, times in part["down"].items()
+                                     for a, b in rules.down_runs(times)])
     for incident in incidents:
         incident["ticket"] = rules.planned_ticket(incident, windows)
         incident["planned"] = incident["ticket"] is not None
     incidents.sort(key=lambda i: i["start"])
-    sleepers = sorted((s for p in parts for s in p["sleepers"]), key=lambda s: s["cell"])
+    sleepers = sorted(part["sleepers"], key=lambda s: s["cell"])
 
-    grid = {c: codes for p in parts for c, codes in p["grid"].items()}
+    grid = part["grid"]
     first = min(min(codes) for codes in grid.values())
     last = max(max(codes) for codes in grid.values())
     timeline = range(first, last + 1, rules.STEP)
     series = []                                    # network totals per interval
     for t in timeline:
-        slots = [p["timeline"][t] for p in parts if t in p["timeline"]]
-        carried, prb_sum, prb_count, down = (sum(column) for column in zip(*slots)) if slots else (0, 0, 0, 0)
+        carried, prb_sum, prb_count, down = part["timeline"].get(t, (0, 0, 0, 0))
         series.append([t, round(carried / 1e9, 3), round(prb_sum / prb_count, 2) if prb_count else None, down])
     rows = []
     for cell, info in sorted(cells.items()):
@@ -241,10 +277,11 @@ def main():
     parser.add_argument("--data", default="data")
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--out", default="out/results.json")
+    parser.add_argument("--state", default="out/state")
     args = parser.parse_args()
     if args.workers < 1:
         parser.error("--workers must be 1 or more")
-    results = run(args.data, args.workers)
+    results = run(args.data, args.workers, args.state)
     os.makedirs(os.path.dirname(args.out) or ".", exist_ok=True)
     with open(args.out, "w") as f:
         json.dump(results, f)

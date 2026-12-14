@@ -4,7 +4,7 @@ from datetime import datetime, timezone, timedelta
 STEP = 300                      # one interval, in seconds
 MAX_LATE = 2 * 3600             # R2: a row arrives at most 2 hours late
 DOWN_AVAIL_SEC = 0              # R4: down when avail_sec is this or lower
-MIN_DOWN_INTERVALS = 2          # R5: this many down intervals in a row make an incident
+MIN_DOWN_INTERVALS = 3          # R5: this many down intervals in a row make an incident
 RATIO_VENDORS = {"CHARLIE"}     # these send PRB as 0-1 (the dictionary wrongly says BRAVO)
 IST = timezone(timedelta(hours=5, minutes=30))
 
