@@ -63,9 +63,9 @@ class Worker:
         runs, sleepers, grid = [], [], {}
         for cell, series in self.history.items():
             times = sorted(series)
-            down = [t for t in times if series[t][3] == 0]
+            down = [t for t in times if rules.is_down(series[t][3])]
             runs += [(cell, a, b) for a, b in rules.down_runs(down)]
-            codes = {t: ("D" if series[t][3] == 0 else "U") for t in times}
+            codes = {t: ("D" if rules.is_down(series[t][3]) else "U") for t in times}
             suspect = find_sleeping(cell, series, times)
             if suspect:
                 for t in suspect.pop("times"):

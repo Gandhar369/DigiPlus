@@ -23,6 +23,14 @@ API: `/api/summary`, `/api/incidents`, `/api/sleeping`, `/api/map`. Every JSON r
 - The parent merges incidents by site and checks them against maintenance windows.
 - `rules.py` holds R1 to R7. Maintenance times are converted from IST to UTC.
 
+## Changing a rule
+
+| To change | Edit |
+|---|---|
+| Lateness, down threshold, incident length, PRB units, sleeping settings | the constants at the top of `rules.py` |
+| Counter, merging or planned logic | the matching function in `rules.py` |
+| A new input column or file | `Worker.finalise` or `load_reference` in `pipeline.py` |
+
 ## What is wrong in the data dictionary
 
 It says ALPHA and CHARLIE send PRB as a percentage and BRAVO as a ratio. In the data **CHARLIE** sends the ratio; ALPHA and BRAVO send percentages.

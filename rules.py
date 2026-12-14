@@ -3,6 +3,8 @@ from datetime import datetime, timezone, timedelta
 
 STEP = 300                      # one interval, in seconds
 MAX_LATE = 2 * 3600             # R2: a row arrives at most 2 hours late
+DOWN_AVAIL_SEC = 0              # R4: down when avail_sec is this or lower
+MIN_DOWN_INTERVALS = 2          # R5: this many down intervals in a row make an incident
 RATIO_VENDORS = {"CHARLIE"}     # these send PRB as 0-1 (the dictionary wrongly says BRAVO)
 IST = timezone(timedelta(hours=5, minutes=30))
 
@@ -38,15 +40,20 @@ def prb_percent(vendor, value):
     return float(value) * (100 if vendor in RATIO_VENDORS else 1)
 
 
+def is_down(avail_sec):
+    """R4"""
+    return avail_sec <= DOWN_AVAIL_SEC
+
+
 def down_runs(times):
-    """R4 + R5: from sorted down-interval start times, return (start, end) of runs of 2 or more.
+    """R4 + R5: from sorted down-interval start times, return (start, end) of long enough runs.
     A missing row leaves a hole in the times, so it breaks the run."""
     runs, i = [], 0
     while i < len(times):
         j = i
         while j + 1 < len(times) and times[j + 1] - times[j] == STEP:
             j += 1
-        if j > i:
+        if j - i + 1 >= MIN_DOWN_INTERVALS:
             runs.append((times[i], times[j] + STEP))
         i = j + 1
     return runs
