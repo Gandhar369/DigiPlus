@@ -13,7 +13,7 @@ Needs Python 3.9 or newer. Nothing to install.
 3. `python3 server.py`, then open http://localhost:8000
 4. Tests: `python3 -m unittest`
 
-API: `/api/summary`, `/api/incidents`, `/api/sleeping`, `/api/map`. Every JSON response carries `handover_ref`.
+API: `/api/summary`, `/api/incidents`, `/api/sleeping`, `/api/map`, `/api/timeseries`. Every JSON response carries `handover_ref`.
 
 ## How it works
 
@@ -57,8 +57,8 @@ Limit: with 48 hours of data, only day 2 can be checked, against a single earlie
 
 | Workers | Rows per second |
 |---|---|
-| 1 | 224,703 |
-| 4 | 470,698 |
+| 1 | 195,412 |
+| 4 | 435,218 |
 
 Both give identical incidents, suspects and map. Timing runs from starting the workers to the merged result, without writing the JSON file.
 

@@ -22,6 +22,10 @@
   .card { border: 1px solid #ddd; border-radius: 6px; padding: 10px; margin-bottom: 10px; }
   svg { width: 100%; height: 90px; display: block; }
   label { margin-right: 12px; }
+  .charts { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 480px), 1fr)); gap: 12px; }
+  .charts h3 { font-size: 14px; margin: 0 0 4px; }
+  .charts svg { height: auto; }
+  .charts text { font-size: 11px; fill: #555; }
   #find { font: inherit; padding: 6px 8px; width: 260px; max-width: 100%; margin-top: 14px; }
 </style>
 </head>
@@ -30,6 +34,10 @@
 <p id="period"></p>
 <div class="tiles" id="tiles"></div>
 <input id="find" type="search" placeholder="Find a site or cell, e.g. MH4947" aria-label="Find a site or cell">
+
+<h2>The network over 48 hours</h2>
+<p>Totals for all cells, every 5 minutes, in IST. Hover for values. Traffic from a gap in rows is counted at the next reading.</p>
+<div class="charts" id="charts"></div>
 
 <h2>Incidents</h2>
 <label><input type="checkbox" id="unplannedOnly"> Unplanned only</label>
@@ -59,8 +67,8 @@ const ist = (t, short) => new Date(t * 1000).toLocaleString("en-GB", {timeZone: 
 const cell = (row, text) => { const td = row.insertCell(); td.textContent = text; return td; };
 
 async function main() {
-  const [summary, incidents, sleeping, map] = await Promise.all(
-    ["summary", "incidents", "sleeping", "map"].map(n => get("/api/" + n)));
+  const [summary, incidents, sleeping, map, series] = await Promise.all(
+    ["summary", "incidents", "sleeping", "map", "timeseries"].map(n => get("/api/" + n)));
 
   for (const [name, value] of [["Unplanned incidents", summary.unplanned_incidents],
       ["All incidents", summary.incidents], ["Sleeping suspects", summary.sleeping_cells.length],
@@ -70,6 +78,11 @@ async function main() {
     tile.className = "tile";
     tile.append(Object.assign(document.createElement("b"), {textContent: value.toLocaleString()}), name);
   }
+
+  lineChart("Traffic, GB per 5 minutes", series.map(p => [p[0], p[1]]), "GB");
+  lineChart("How full cells are (mean PRB, %)", series.map(p => [p[0], p[2]]), "%");
+  lineChart("Cells switched off", series.map(p => [p[0], p[3]]), "cells");
+  outageChart(incidents);
 
   // Map: sort by site, and colour down slots inside a planned incident blue.
   const rows = [...map.cells].sort((a, b) => a.cell.localeCompare(b.cell)).map(c => ({...c, codes: [...c.codes]}));
@@ -148,6 +161,63 @@ async function main() {
     const row = rows.findIndex(r => r.cell.includes(wanted()));
     if (wanted() && row >= 0) $("mapbox").scrollTo({top: row * ROW * 2, left: 0});
   };
+}
+
+const svgEl = (parent, name, attrs, text) => {
+  const el = parent.appendChild(document.createElementNS("http://www.w3.org/2000/svg", name));
+  for (const k in attrs) el.setAttribute(k, attrs[k]);
+  if (text !== undefined) el.textContent = text;
+  return el;
+};
+
+function chartBox(title) {
+  const box = $("charts").appendChild(document.createElement("div"));
+  box.className = "card";
+  box.appendChild(document.createElement("h3")).textContent = title;
+  return svgEl(box, "svg", {viewBox: "0 0 520 200", role: "img", "aria-label": title});
+}
+
+function showTip(event, text) {
+  Object.assign($("tip").style, {display: "block", left: Math.min(event.clientX + 12, innerWidth - 200) + "px", top: event.clientY + 12 + "px"});
+  $("tip").textContent = text;
+}
+
+// One line over time. points = [[seconds, value]].
+function lineChart(title, points, unit) {
+  const svg = chartBox(title), L = 36, R = 510, T = 10, B = 175;
+  const max = Math.max(...points.map(p => p[1])) || 1, t0 = points[0][0], t1 = points[points.length - 1][0];
+  const x = t => L + (t - t0) / (t1 - t0) * (R - L), y = v => B - v / max * (B - T);
+  for (const v of [0, max / 2, max]) {
+    svgEl(svg, "line", {x1: L, x2: R, y1: y(v), y2: y(v), stroke: "#e5e5e5"});
+    svgEl(svg, "text", {x: L - 4, y: y(v) + 4, "text-anchor": "end"}, Math.round(v));
+  }
+  for (let t = t0; t <= t1; t += 43200)          // a label every 12 hours
+    svgEl(svg, "text", {x: x(t), y: 192, "text-anchor": t === t0 ? "start" : "middle"}, ist(t));
+  svgEl(svg, "polyline", {points: points.map(p => `${x(p[0])},${y(p[1])}`).join(" "), fill: "none", stroke: "#2a78d6", "stroke-width": 1.5});
+  const cursor = svgEl(svg, "line", {y1: T, y2: B, stroke: "#555", visibility: "hidden"});
+  svg.onmousemove = e => {
+    const box = svg.getBoundingClientRect(), at = (e.clientX - box.left) / box.width * 520;
+    const i = Math.max(0, Math.min(points.length - 1, Math.round((at - L) / (R - L) * (points.length - 1))));
+    cursor.setAttribute("x1", x(points[i][0])); cursor.setAttribute("x2", x(points[i][0]));
+    cursor.setAttribute("visibility", "visible");
+    showTip(e, `${ist(points[i][0])} IST\n${points[i][1].toLocaleString()} ${unit}`);
+  };
+  svg.onmouseleave = () => { cursor.setAttribute("visibility", "hidden"); $("tip").style.display = "none"; };
+}
+
+// The ten longest incidents, red if unplanned and blue if planned, as on the map.
+function outageChart(incidents) {
+  const svg = chartBox("Ten longest incidents, minutes (red: unplanned, blue: planned)");
+  const top = [...incidents].sort((a, b) => (b.end - b.start) - (a.end - a.start)).slice(0, 10);
+  const max = (top[0].end - top[0].start) / 60;
+  top.forEach((inc, i) => {
+    const minutes = (inc.end - inc.start) / 60, y = 4 + i * 19, width = minutes / max * 390;
+    svgEl(svg, "text", {x: 0, y: y + 11}, inc.site);
+    const bar = svgEl(svg, "rect", {x: 60, y, width, height: 14, rx: 3, fill: inc.planned ? "#2f6fdf" : "#d92d20"});
+    svgEl(svg, "text", {x: 66 + width, y: y + 11}, minutes + (inc.planned ? " planned" : ""));
+    bar.onmousemove = e => showTip(e, `${inc.site}: ${ist(inc.start)} to ${ist(inc.end)} IST\n${inc.cells.join(", ")}`);
+    bar.onmouseleave = () => $("tip").style.display = "none";
+  });
 }
 
 // Traffic by time of day, day 1 over day 2.

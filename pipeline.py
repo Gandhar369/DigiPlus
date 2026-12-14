@@ -27,6 +27,7 @@ class Worker:
         self.stats = {"clean": 0, "duplicates": 0, "too_late": 0,
                       "bytes": 0, "prb_sum": 0.0, "prb_count": 0}
         self.finalised_before = 0
+        self.timeline = {}              # ts -> [bytes, prb_sum, prb_count, cells_down]
 
     def add(self, line):
         seq, ts, cell, *fields = line.rstrip("\r\n").split(",")
@@ -44,6 +45,7 @@ class Worker:
     def finalise(self, before):
         """Process, in time order, every interval that can no longer change."""
         for ts in sorted(t for t in self.pending if t < before):
+            slot = self.timeline.setdefault(ts, [0, 0.0, 0, 0])
             for cell, (_, fields) in self.pending.pop(ts).items():
                 counter, prb, users, _drops, attempts, avail = fields
                 counter = int(counter)
@@ -55,6 +57,10 @@ class Worker:
                 if percent is not None:
                     self.stats["prb_sum"] += percent
                     self.stats["prb_count"] += 1
+                    slot[1] += percent
+                    slot[2] += 1
+                slot[0] += carried
+                slot[3] += rules.is_down(int(avail))
                 self.history.setdefault(cell, {})[ts] = (
                     carried, float(users or 0), int(attempts or 0), int(avail))
         self.finalised_before = max(self.finalised_before, before)
@@ -72,7 +78,8 @@ class Worker:
                     codes[t] = "S"
                 sleepers.append(suspect)
             grid[cell] = codes
-        return {"stats": self.stats, "runs": runs, "sleepers": sleepers, "grid": grid}
+        return {"stats": self.stats, "runs": runs, "sleepers": sleepers, "grid": grid,
+                "timeline": self.timeline}
 
 
 def find_sleeping(cell, series, times):
@@ -203,6 +210,11 @@ def combine(parts, cells, windows):
     first = min(min(codes) for codes in grid.values())
     last = max(max(codes) for codes in grid.values())
     timeline = range(first, last + 1, rules.STEP)
+    series = []                                    # network totals per interval
+    for t in timeline:
+        slots = [p["timeline"][t] for p in parts if t in p["timeline"]]
+        carried, prb_sum, prb_count, down = (sum(column) for column in zip(*slots)) if slots else (0, 0, 0, 0)
+        series.append([t, round(carried / 1e9, 3), round(prb_sum / prb_count, 2) if prb_count else None, down])
     rows = []
     for cell, info in sorted(cells.items()):
         off = info["decommissioned_at"]
@@ -220,7 +232,7 @@ def combine(parts, cells, windows):
         "unplanned_incidents": sum(not i["planned"] for i in incidents),
         "sleeping_cells": [s["cell"] for s in sleepers],
     }
-    return {"summary": summary, "incidents": incidents, "sleeping": sleepers,
+    return {"summary": summary, "incidents": incidents, "sleeping": sleepers, "timeseries": series,
             "map": {"start": first, "step": rules.STEP, "cells": rows}}
 
 

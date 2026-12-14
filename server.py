@@ -6,7 +6,8 @@ from urllib.parse import urlparse
 
 HANDOVER_REF = "NOC-5879"
 ROUTES = {"/api/summary": "summary", "/api/incidents": "incidents",
-          "/api/sleeping": "sleeping", "/api/map": "map"}
+          "/api/sleeping": "sleeping", "/api/map": "map",
+          "/api/timeseries": "timeseries"}
 
 
 def envelope(**body):
