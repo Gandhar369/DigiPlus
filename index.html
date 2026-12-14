@@ -1,0 +1,159 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NOC shift console</title>
+<style>
+  body { font: 14px/1.4 system-ui, sans-serif; margin: 0; padding: 16px; background: #fff; color: #1a1a1a; }
+  h1 { font-size: 20px; margin: 0 0 12px; }
+  h2 { font-size: 16px; margin: 28px 0 8px; }
+  .tiles { display: flex; flex-wrap: wrap; gap: 8px; }
+  .tile { border: 1px solid #ddd; border-radius: 6px; padding: 8px 14px; }
+  .tile b { display: block; font-size: 22px; }
+  table { border-collapse: collapse; width: 100%; }
+  th, td { text-align: left; padding: 4px 10px 4px 0; border-bottom: 1px solid #eee; }
+  tbody tr { cursor: pointer; }
+  tbody tr:hover { background: #f3f6fb; }
+  .key span { margin-right: 14px; white-space: nowrap; }
+  .key i { display: inline-block; width: 10px; height: 10px; margin-right: 4px; border: 1px solid #999; }
+  #mapbox { position: relative; height: 520px; overflow: auto; border: 1px solid #ddd; }
+  #tip { position: fixed; display: none; background: #111; color: #fff; padding: 4px 8px; border-radius: 4px; font-size: 12px; pointer-events: none; white-space: pre; }
+  .card { border: 1px solid #ddd; border-radius: 6px; padding: 10px; margin-bottom: 10px; }
+  svg { width: 100%; height: 90px; display: block; }
+  label { margin-right: 12px; }
+</style>
+</head>
+<body>
+<h1>NOC shift console</h1>
+<div class="tiles" id="tiles"></div>
+
+<h2>Incidents</h2>
+<label><input type="checkbox" id="unplannedOnly"> Unplanned only</label>
+<div style="overflow-x:auto"><table>
+  <thead><tr><th>Site</th><th>Start (IST)</th><th>End (IST)</th><th>Minutes</th><th>Cells</th><th>Type</th></tr></thead>
+  <tbody id="incidents"></tbody>
+</table></div>
+
+<h2>All cells over time</h2>
+<p class="key" id="key"></p>
+<p>One row per cell, one column per 5 minutes, times in IST. Hover for details; click an incident above to jump to it.</p>
+<div id="mapbox"><canvas id="map"></canvas></div>
+
+<h2>Sleeping-cell suspects</h2>
+<p>Available, with no users and no traffic, at a time when the cell was busy 24 hours earlier. Grey line: day 1. Red line: day 2. Shaded: suspect period. Each chart runs 24 hours, starting at 05:30 IST.</p>
+<div id="sleeping"></div>
+<div id="tip"></div>
+
+<script>
+const COLOURS = {U: "#cfe8d4", D: "#d92d20", P: "#2f6fdf", S: "#7b2cbf", ".": "#9a9a9a", X: "#3f3f3f"};
+const NAMES = {U: "up", D: "down", P: "down, planned incident", S: "sleeping suspect", ".": "no row", X: "decommissioned"};
+const ROW = 3, COL = 2, LABEL = 76;
+const $ = id => document.getElementById(id);
+const get = async path => (await (await fetch(path)).json()).data;
+const ist = (t, short) => new Date(t * 1000).toLocaleString("en-GB", {timeZone: "Asia/Kolkata",
+  day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit", ...(short ? {day: undefined, month: undefined} : {})});
+const cell = (row, text) => { const td = row.insertCell(); td.textContent = text; return td; };
+
+async function main() {
+  const [summary, incidents, sleeping, map] = await Promise.all(
+    ["summary", "incidents", "sleeping", "map"].map(n => get("/api/" + n)));
+
+  for (const [name, value] of [["Unplanned incidents", summary.unplanned_incidents],
+      ["All incidents", summary.incidents], ["Sleeping suspects", summary.sleeping_cells.length],
+      ["Traffic, GB", summary.total_gb], ["Mean PRB, %", summary.mean_prb],
+      ["Clean readings", summary.clean_readings]]) {
+    const tile = $("tiles").appendChild(document.createElement("div"));
+    tile.className = "tile";
+    tile.append(Object.assign(document.createElement("b"), {textContent: value.toLocaleString()}), name);
+  }
+
+  // Map: sort by site, and colour down slots inside a planned incident blue.
+  const rows = [...map.cells].sort((a, b) => a.cell.localeCompare(b.cell)).map(c => ({...c, codes: [...c.codes]}));
+  const index = Object.fromEntries(rows.map((r, i) => [r.cell, i]));
+  const slot = t => (t - map.start) / map.step;
+  for (const inc of incidents.filter(i => i.planned))
+    for (const id of inc.cells)
+      for (let s = slot(inc.start); s < slot(inc.end); s++)
+        if (rows[index[id]].codes[s] === "D") rows[index[id]].codes[s] = "P";
+
+  const canvas = $("map"), n = rows[0].codes.length;
+  canvas.width = LABEL + n * COL; canvas.height = 14 + rows.length * ROW * 2;
+  const g = canvas.getContext("2d");
+  g.font = "10px system-ui";
+  rows.forEach((r, y) => {
+    r.codes.forEach((code, x) => { g.fillStyle = COLOURS[code]; g.fillRect(LABEL + x * COL, 14 + y * ROW * 2, COL, ROW * 2 - 1); });
+    if (y % 3 === 0) { g.fillStyle = "#333"; g.fillText(r.cell.split("-")[0], 4, 22 + y * ROW * 2); }
+  });
+  g.fillStyle = "#333";
+  for (let s = 0; s < n; s += 72) g.fillText(ist(map.start + s * map.step), LABEL + s * COL, 10);
+
+  for (const code of Object.keys(COLOURS)) {
+    const span = $("key").appendChild(document.createElement("span"));
+    span.appendChild(document.createElement("i")).style.background = COLOURS[code];
+    span.append(NAMES[code]);
+  }
+  canvas.onmousemove = e => {
+    const x = Math.floor((e.offsetX - LABEL) / COL), y = Math.floor((e.offsetY - 14) / (ROW * 2));
+    const tip = $("tip");
+    if (x < 0 || x >= n || y < 0 || y >= rows.length) { tip.style.display = "none"; return; }
+    tip.textContent = `${rows[y].cell} (${rows[y].vendor})\n${ist(map.start + x * map.step)} IST\n${NAMES[rows[y].codes[x]]}`;
+    Object.assign(tip.style, {display: "block", left: e.clientX + 12 + "px", top: e.clientY + 12 + "px"});
+  };
+  canvas.onmouseleave = () => $("tip").style.display = "none";
+
+  function listIncidents() {
+    $("incidents").replaceChildren();
+    for (const inc of incidents.filter(i => !$("unplannedOnly").checked || !i.planned)) {
+      const tr = $("incidents").insertRow();
+      cell(tr, inc.site); cell(tr, ist(inc.start)); cell(tr, ist(inc.end));
+      cell(tr, (inc.end - inc.start) / 60); cell(tr, inc.cells.join(", "));
+      cell(tr, inc.planned ? "Planned (" + inc.ticket + ")" : "Unplanned");
+      tr.onclick = () => {
+        const box = $("mapbox");
+        const x = LABEL + slot(inc.start) * COL;        // scroll sideways only if it is off screen
+        box.scrollTo({top: index[inc.cells[0]] * ROW * 2 - 200, left: x < box.clientWidth - 100 ? 0 : x - 200});
+        box.scrollIntoView({behavior: "smooth", block: "center"});
+      };
+    }
+  }
+  $("unplannedOnly").onchange = listIncidents;
+  listIncidents();
+
+  for (const s of sleeping) {
+    const card = $("sleeping").appendChild(document.createElement("div"));
+    card.className = "card";
+    card.appendChild(document.createElement("b")).textContent = s.cell;
+    card.appendChild(document.createElement("div")).textContent =
+      `${ist(s.start)} to ${ist(s.end)} IST (${s.intervals} readings). Traffic ${s.gb_now.toFixed(2)} GB, ` +
+      `against ${s.gb_yesterday.toFixed(2)} GB a day earlier. Average users ${s.users_now.toFixed(1)}, against ${s.users_yesterday.toFixed(1)}.`;
+    card.appendChild(chart(s));
+  }
+}
+
+// Traffic by time of day, day 1 over day 2.
+function chart(s) {
+  const NS = "http://www.w3.org/2000/svg";
+  const add = (parent, name, attrs) => {
+    const el = parent.appendChild(document.createElementNS(NS, name));
+    for (const k in attrs) el.setAttribute(k, attrs[k]);
+    return el;
+  };
+  const svg = document.createElementNS(NS, "svg");
+  svg.setAttribute("viewBox", "0 0 1000 90");
+  svg.setAttribute("preserveAspectRatio", "none");
+  const day = Math.floor(s.start / 86400) * 86400;          // UTC day of the suspect period
+  const max = Math.max(...s.series.map(p => p[1])) || 1;
+  const x = t => (t / 86400) * 1000, y = v => 88 - (v / max) * 84;
+  add(svg, "rect", {x: x(s.start - day), y: 0, width: x(s.end - s.start), height: 90, fill: "#efe3fa"});
+  for (const [from, colour] of [[day - 86400, "#999"], [day, "#d92d20"]]) {
+    const points = s.series.filter(p => p[0] >= from && p[0] < from + 86400).map(p => `${x(p[0] - from)},${y(p[1])}`);
+    add(svg, "polyline", {points: points.join(" "), fill: "none", stroke: colour, "stroke-width": 1.5, "vector-effect": "non-scaling-stroke"});
+  }
+  return svg;
+}
+
+main().catch(err => $("tiles").textContent = "Could not load results: " + err.message);
+</script>
+</body>
+</html>

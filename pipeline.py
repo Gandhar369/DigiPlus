@@ -80,13 +80,13 @@ def find_sleeping(cell, series, times):
     best, current = [], []
     for t in times:
         carried, users, attempts, avail = series[t]
-        yesterday = series.get(t - 86400)
-        quiet = (yesterday is not None and avail == 300 and users == 0 and attempts == 0
-                 and yesterday[0] >= rules.MIN_BASELINE_BYTES
-                 and carried <= rules.QUIET_FRACTION * yesterday[0])
-        if not quiet:
+        if users > 0 or attempts > 0 or avail < 300:       # serving someone, or down: run ends
             current = []
             continue
+        yesterday = series.get(t - 86400)
+        if (yesterday is None or yesterday[0] < rules.MIN_BASELINE_BYTES
+                or carried > rules.QUIET_FRACTION * yesterday[0]):
+            continue        # nothing to compare with: neither extends nor ends the run
         if current and t - current[-1] > 3 * rules.STEP:   # allow up to 2 missing rows
             current = []
         current.append(t)
@@ -94,7 +94,7 @@ def find_sleeping(cell, series, times):
             best = list(current)
     if len(best) < rules.MIN_SLEEP_INTERVALS:
         return None
-    before = [series[t - 86400] for t in best]
+    before = [series[t - 86400] for t in best]   # every t in best has one
     return {
         "cell": cell, "start": best[0], "end": best[-1] + rules.STEP,
         "intervals": len(best), "times": best,
