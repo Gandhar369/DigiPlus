@@ -5,40 +5,64 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>NOC shift console</title>
 <style>
-  body { font: 14px/1.4 system-ui, sans-serif; margin: 0; padding: 16px; background: #fff; color: #1a1a1a; }
-  h1 { font-size: 20px; margin: 0 0 12px; }
-  h2 { font-size: 16px; margin: 28px 0 8px; }
-  .tiles { display: flex; flex-wrap: wrap; gap: 8px; }
-  .tile { border: 1px solid #ddd; border-radius: 6px; padding: 8px 14px; }
-  .tile b { display: block; font-size: 22px; }
-  table { border-collapse: collapse; width: 100%; }
-  th, td { text-align: left; padding: 4px 10px 4px 0; border-bottom: 1px solid #eee; }
+  :root { --ink: #1f2430; --muted: #6b7180; --line: #e6e3dc; --paper: #f7f6f2; --card: #fff; --accent: #2f4b7c; }
+  * { box-sizing: border-box; }
+  body { font: 14px/1.55 system-ui, -apple-system, "Segoe UI", sans-serif; margin: 0; background: var(--paper); color: var(--ink); }
+  main { max-width: 1320px; margin: 0 auto; padding: 32px 24px 56px; }
+  header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: end; gap: 12px; padding-bottom: 18px; border-bottom: 1px solid var(--line); }
+  h1, h2 { font-family: Georgia, "Times New Roman", serif; font-weight: 400; }
+  h1 { font-size: 30px; margin: 0; }
+  h2 { font-size: 20px; margin: 0 0 4px; }
+  p { margin: 0 0 14px; color: var(--muted); }
+  #period { margin: 4px 0 0; }
+  .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 12px; margin: 22px 0; }
+  .tile { display: flex; flex-direction: column-reverse; justify-content: flex-end; background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; color: var(--muted); font-size: 12px; }
+  .tile b { font: 400 28px/1.3 Georgia, serif; color: var(--ink); }
+  section { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 22px 24px; margin-bottom: 18px; }
+  table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
+  th, td { text-align: left; padding: 9px 14px 9px 0; border-bottom: 1px solid var(--line); }
+  th { font-size: 12px; font-weight: 600; color: var(--muted); }
   tbody tr { cursor: pointer; }
-  tbody tr:hover { background: #f3f6fb; }
-  .key span { margin-right: 14px; white-space: nowrap; }
-  .key i { display: inline-block; width: 10px; height: 10px; margin-right: 4px; border: 1px solid #999; }
-  #mapbox { position: relative; height: 520px; overflow: auto; border: 1px solid #ddd; }
-  #tip { position: fixed; display: none; background: #111; color: #fff; padding: 4px 8px; border-radius: 4px; font-size: 12px; pointer-events: none; white-space: pre; }
-  .card { border: 1px solid #ddd; border-radius: 6px; padding: 10px; margin-bottom: 10px; }
+  tbody tr:hover { background: var(--paper); }
+  .type::before { content: ""; display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 8px; }
+  .type.planned::before { background: #2f6fdf; }
+  .type.unplanned::before { background: #d92d20; }
+  .key { font-size: 12px; }
+  .key span { margin-right: 16px; white-space: nowrap; }
+  .key i { display: inline-block; width: 10px; height: 10px; margin-right: 6px; border-radius: 3px; border: 1px solid rgba(0,0,0,.12); }
+  #mapbox { position: relative; height: 520px; overflow: auto; border: 1px solid var(--line); border-radius: 8px; }
+  #tip { position: fixed; display: none; background: var(--ink); color: #fff; padding: 6px 10px; border-radius: 6px; font-size: 12px; pointer-events: none; white-space: pre; z-index: 2; }
+  .card { border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; margin-bottom: 12px; }
+  .card div { color: var(--muted); font-size: 13px; margin-bottom: 6px; }
   svg { width: 100%; height: 90px; display: block; }
-  label { margin-right: 12px; }
+  label { display: inline-block; margin: 0 12px 8px 0; color: var(--muted); }
+  input[type=checkbox] { accent-color: var(--accent); }
+  #find { font: inherit; padding: 9px 14px; width: 290px; max-width: 100%; border: 1px solid var(--line); border-radius: 999px; background: var(--card); }
+  #find:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
   .charts { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 480px), 1fr)); gap: 12px; }
-  .charts h3 { font-size: 14px; margin: 0 0 4px; }
+  .charts .card { margin: 0; }
+  .charts h3 { font-size: 13px; font-weight: 600; margin: 0 0 8px; }
   .charts svg { height: auto; }
-  .charts text { font-size: 11px; fill: #555; }
-  #find { font: inherit; padding: 6px 8px; width: 260px; max-width: 100%; margin-top: 14px; }
+  .charts text { font-size: 11px; fill: var(--muted); }
+  @media (max-width: 600px) { main { padding: 20px 16px; } section { padding: 16px; } }
 </style>
 </head>
 <body>
-<h1>NOC shift console</h1>
-<p id="period"></p>
+<main>
+<header>
+  <div><h1>NOC shift console</h1><p id="period"></p></div>
+  <input id="find" type="search" placeholder="Find a site or cell, e.g. MH4947" aria-label="Find a site or cell">
+</header>
 <div class="tiles" id="tiles"></div>
-<input id="find" type="search" placeholder="Find a site or cell, e.g. MH4947" aria-label="Find a site or cell">
 
+<section>
 <h2>The network over 48 hours</h2>
 <p>Totals for all cells, every 5 minutes, in IST. Hover for values. Traffic from a gap in rows is counted at the next reading.</p>
 <div class="charts" id="charts"></div>
 
+</section>
+
+<section>
 <h2>Incidents</h2>
 <label><input type="checkbox" id="unplannedOnly"> Unplanned only</label>
 <div style="overflow-x:auto"><table>
@@ -46,20 +70,28 @@
   <tbody id="incidents"></tbody>
 </table></div>
 
+</section>
+
+<section>
 <h2>All cells over time</h2>
 <p class="key" id="key"></p>
 <p>One row per cell, one column per 5 minutes, times in IST. Hover for details; click an incident above to jump to it.</p>
 <div id="mapbox"><canvas id="map"></canvas></div>
 
+</section>
+
+<section>
 <h2>Sleeping-cell suspects</h2>
 <p>Available, with no users and no traffic, at a time when the cell was busy 24 hours earlier. Grey line: day 1. Red line: day 2. Shaded: suspect period. Each chart runs 24 hours, starting at 05:30 IST.</p>
 <div id="sleeping"></div>
+</section>
+</main>
 <div id="tip"></div>
 
 <script>
-const COLOURS = {U: "#cfe8d4", D: "#d92d20", P: "#2f6fdf", S: "#7b2cbf", ".": "#9a9a9a", X: "#3f3f3f"};
+const COLOURS = {U: "#dbe7df", D: "#d92d20", P: "#2f6fdf", S: "#7b2cbf", ".": "#9a9a9a", X: "#3f3f3f"};
 const NAMES = {U: "up", D: "down", P: "down, planned incident", S: "sleeping suspect", ".": "no row", X: "decommissioned"};
-const ROW = 3, COL = 2, LABEL = 76;
+const ROW = 3, COL = 2, LABEL = 56;
 const $ = id => document.getElementById(id);
 const get = async path => (await (await fetch(path)).json()).data;
 const ist = (t, short) => new Date(t * 1000).toLocaleString("en-GB", {timeZone: "Asia/Kolkata",
@@ -130,7 +162,7 @@ async function main() {
       const tr = $("incidents").insertRow();
       cell(tr, inc.site); cell(tr, ist(inc.start)); cell(tr, ist(inc.end));
       cell(tr, (inc.end - inc.start) / 60); cell(tr, inc.cells.join(", "));
-      cell(tr, inc.planned ? "Planned (" + inc.ticket + ")" : "Unplanned");
+      cell(tr, inc.planned ? "Planned (" + inc.ticket + ")" : "Unplanned").className = "type " + (inc.planned ? "planned" : "unplanned");
       tr.onclick = () => {
         const box = $("mapbox");
         const x = LABEL + slot(inc.start) * COL;        // scroll sideways only if it is off screen
