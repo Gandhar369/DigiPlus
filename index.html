@@ -22,11 +22,14 @@
   .card { border: 1px solid #ddd; border-radius: 6px; padding: 10px; margin-bottom: 10px; }
   svg { width: 100%; height: 90px; display: block; }
   label { margin-right: 12px; }
+  #find { font: inherit; padding: 6px 8px; width: 260px; max-width: 100%; margin-top: 14px; }
 </style>
 </head>
 <body>
 <h1>NOC shift console</h1>
+<p id="period"></p>
 <div class="tiles" id="tiles"></div>
+<input id="find" type="search" placeholder="Find a site or cell, e.g. MH4947" aria-label="Find a site or cell">
 
 <h2>Incidents</h2>
 <label><input type="checkbox" id="unplannedOnly"> Unplanned only</label>
@@ -102,9 +105,15 @@ async function main() {
   };
   canvas.onmouseleave = () => $("tip").style.display = "none";
 
+  const end = map.start + n * map.step;
+  $("period").textContent = `Data from ${ist(map.start)} to ${ist(end)} IST.`;
+  const wanted = () => $("find").value.trim().toUpperCase();
+
   function listIncidents() {
     $("incidents").replaceChildren();
-    for (const inc of incidents.filter(i => !$("unplannedOnly").checked || !i.planned)) {
+    const shown = incidents.filter(i => (!$("unplannedOnly").checked || !i.planned)
+      && i.cells.some(id => id.includes(wanted())));
+    for (const inc of shown) {
       const tr = $("incidents").insertRow();
       cell(tr, inc.site); cell(tr, ist(inc.start)); cell(tr, ist(inc.end));
       cell(tr, (inc.end - inc.start) / 60); cell(tr, inc.cells.join(", "));
@@ -116,6 +125,7 @@ async function main() {
         box.scrollIntoView({behavior: "smooth", block: "center"});
       };
     }
+    if (!shown.length) cell($("incidents").insertRow(), "No matching incidents").colSpan = 6;
   }
   $("unplannedOnly").onchange = listIncidents;
   listIncidents();
@@ -128,7 +138,16 @@ async function main() {
       `${ist(s.start)} to ${ist(s.end)} IST (${s.intervals} readings). Traffic ${s.gb_now.toFixed(2)} GB, ` +
       `against ${s.gb_yesterday.toFixed(2)} GB a day earlier. Average users ${s.users_now.toFixed(1)}, against ${s.users_yesterday.toFixed(1)}.`;
     card.appendChild(chart(s));
+    card.dataset.cell = s.cell;
   }
+
+  // Search narrows the table and the suspects, and scrolls the map to the first match.
+  $("find").oninput = () => {
+    listIncidents();
+    for (const card of $("sleeping").children) card.hidden = !card.dataset.cell.includes(wanted());
+    const row = rows.findIndex(r => r.cell.includes(wanted()));
+    if (wanted() && row >= 0) $("mapbox").scrollTo({top: row * ROW * 2, left: 0});
+  };
 }
 
 // Traffic by time of day, day 1 over day 2.
