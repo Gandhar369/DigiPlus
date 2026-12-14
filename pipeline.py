@@ -1,0 +1,243 @@
+"""Streams kpi_5min.csv as a live feed and writes out/results.json.
+
+reader (this process) -> one queue per worker -> workers -> one result queue -> merge
+All cells of a site go to the same worker, so each cell's history lives in one place.
+"""
+import argparse
+import csv
+import json
+import multiprocessing as mp
+import os
+import queue
+import time
+
+import rules
+
+BATCH_LINES = 2000
+
+
+class Worker:
+    """State for one worker's share of the cells."""
+
+    def __init__(self, vendors):
+        self.vendors = vendors          # cell -> vendor
+        self.pending = {}               # ts -> {cell: (ingest_seq, fields)}, not yet final
+        self.previous = {}              # cell -> last byte counter
+        self.history = {}               # cell -> {ts: (bytes, users, attempts, avail)}
+        self.stats = {"clean": 0, "duplicates": 0, "too_late": 0,
+                      "bytes": 0, "prb_sum": 0.0, "prb_count": 0}
+        self.finalised_before = 0
+
+    def add(self, line):
+        seq, ts, cell, *fields = line.rstrip("\r\n").split(",")
+        seq, ts = int(seq), rules.parse_utc(ts)
+        if ts < self.finalised_before:
+            self.stats["too_late"] += 1
+            return
+        interval = self.pending.setdefault(ts, {})
+        if cell in interval:                      # R1: highest ingest_seq wins
+            self.stats["duplicates"] += 1
+            if seq < interval[cell][0]:
+                return
+        interval[cell] = (seq, fields)
+
+    def finalise(self, before):
+        """Process, in time order, every interval that can no longer change."""
+        for ts in sorted(t for t in self.pending if t < before):
+            for cell, (_, fields) in self.pending.pop(ts).items():
+                counter, prb, users, _drops, attempts, avail = fields
+                counter = int(counter)
+                carried = rules.volume(self.previous.get(cell), counter)
+                self.previous[cell] = counter
+                self.stats["clean"] += 1
+                self.stats["bytes"] += carried
+                percent = rules.prb_percent(self.vendors[cell], prb)
+                if percent is not None:
+                    self.stats["prb_sum"] += percent
+                    self.stats["prb_count"] += 1
+                self.history.setdefault(cell, {})[ts] = (
+                    carried, float(users or 0), int(attempts or 0), int(avail))
+        self.finalised_before = max(self.finalised_before, before)
+
+    def result(self):
+        runs, sleepers, grid = [], [], {}
+        for cell, series in self.history.items():
+            times = sorted(series)
+            down = [t for t in times if series[t][3] == 0]
+            runs += [(cell, a, b) for a, b in rules.down_runs(down)]
+            codes = {t: ("D" if series[t][3] == 0 else "U") for t in times}
+            suspect = find_sleeping(cell, series, times)
+            if suspect:
+                for t in suspect.pop("times"):
+                    codes[t] = "S"
+                sleepers.append(suspect)
+            grid[cell] = codes
+        return {"stats": self.stats, "runs": runs, "sleepers": sleepers, "grid": grid}
+
+
+def find_sleeping(cell, series, times):
+    """Available, no users or traffic, at a time when it was busy 24 hours earlier."""
+    best, current = [], []
+    for t in times:
+        carried, users, attempts, avail = series[t]
+        yesterday = series.get(t - 86400)
+        quiet = (yesterday is not None and avail == 300 and users == 0 and attempts == 0
+                 and yesterday[0] >= rules.MIN_BASELINE_BYTES
+                 and carried <= rules.QUIET_FRACTION * yesterday[0])
+        if not quiet:
+            current = []
+            continue
+        if current and t - current[-1] > 3 * rules.STEP:   # allow up to 2 missing rows
+            current = []
+        current.append(t)
+        if len(current) > len(best):
+            best = list(current)
+    if len(best) < rules.MIN_SLEEP_INTERVALS:
+        return None
+    before = [series[t - 86400] for t in best]
+    return {
+        "cell": cell, "start": best[0], "end": best[-1] + rules.STEP,
+        "intervals": len(best), "times": best,
+        "users_now": sum(series[t][1] for t in best) / len(best),
+        "users_yesterday": sum(b[1] for b in before) / len(best),
+        "gb_now": sum(series[t][0] for t in best) / 1e9,
+        "gb_yesterday": sum(b[0] for b in before) / 1e9,
+        "series": [[t, series[t][0], series[t][1]] for t in times],
+    }
+
+
+def run_worker(vendors, inbox, outbox):
+    try:
+        worker = Worker(vendors)
+        while True:
+            message = inbox.get()
+            if message is None:
+                break
+            newest, lines = message
+            for line in lines:
+                worker.add(line)
+            worker.finalise(newest - rules.MAX_LATE)
+        worker.finalise(float("inf"))         # end of feed
+        outbox.put(("ok", worker.result()))
+    except Exception as error:                # tell the parent instead of hanging it
+        outbox.put(("error", repr(error)))
+
+
+def send(inbox, process, message):
+    while True:
+        try:
+            inbox.put(message, timeout=1)     # bounded queue: the reader waits for slow workers
+            return
+        except queue.Full:
+            if not process.is_alive():
+                raise RuntimeError("a worker stopped early")
+
+
+def load_reference(data_dir):
+    with open(os.path.join(data_dir, "cells.csv"), newline="") as f:
+        cells = {r["cell_id"]: r for r in csv.DictReader(f)}
+    with open(os.path.join(data_dir, "maintenance.csv"), newline="") as f:
+        windows = [{"ticket": r["ticket"], "site": r["site_id"], "activity": r["activity"],
+                    "start": rules.parse_ist(r["start_ist"]), "end": rules.parse_ist(r["end_ist"])}
+                   for r in csv.DictReader(f)]
+    return cells, windows
+
+
+def run(data_dir, n_workers):
+    cells, windows = load_reference(data_dir)
+    vendors = {c: r["vendor"] for c, r in cells.items()}
+    sites = sorted({r["site_id"] for r in cells.values()})
+    site_worker = {site: i % n_workers for i, site in enumerate(sites)}
+    route = {c: site_worker[r["site_id"]] for c, r in cells.items()}
+
+    started = time.perf_counter()
+    outbox = mp.Queue()
+    inboxes = [mp.Queue(maxsize=8) for _ in range(n_workers)]
+    workers = [mp.Process(target=run_worker, args=(vendors, q, outbox), daemon=True) for q in inboxes]
+    for process in workers:
+        process.start()
+
+    batches = [[] for _ in range(n_workers)]
+    newest, rows = "", 0
+    with open(os.path.join(data_dir, "kpi_5min.csv")) as feed:
+        next(feed)                                       # header
+        for line in feed:                                # one line at a time
+            _, ts, cell, _ = line.split(",", 3)
+            newest = max(newest, ts)                     # ISO text sorts by time
+            rows += 1
+            i = route[cell]
+            batches[i].append(line)
+            if len(batches[i]) >= BATCH_LINES:
+                send(inboxes[i], workers[i], (rules.parse_utc(newest), batches[i]))
+                batches[i] = []
+    for i in range(n_workers):
+        send(inboxes[i], workers[i], (rules.parse_utc(newest), batches[i]))
+        send(inboxes[i], workers[i], None)
+
+    parts = []
+    for _ in workers:                                    # read results before join()
+        status, payload = outbox.get()
+        if status == "error":
+            raise RuntimeError(payload)
+        parts.append(payload)
+    for process in workers:
+        process.join()
+
+    results = combine(parts, cells, windows)
+    seconds = time.perf_counter() - started
+    results["summary"].update(rows=rows, workers=n_workers, seconds=round(seconds, 2),
+                              rows_per_second=round(rows / seconds))
+    return results
+
+
+def combine(parts, cells, windows):
+    total = {k: sum(p["stats"][k] for p in parts) for k in parts[0]["stats"]}
+    incidents = rules.merge_by_site([r for p in parts for r in p["runs"]])
+    for incident in incidents:
+        incident["ticket"] = rules.planned_ticket(incident, windows)
+        incident["planned"] = incident["ticket"] is not None
+    incidents.sort(key=lambda i: i["start"])
+    sleepers = sorted((s for p in parts for s in p["sleepers"]), key=lambda s: s["cell"])
+
+    grid = {c: codes for p in parts for c, codes in p["grid"].items()}
+    first = min(min(codes) for codes in grid.values())
+    last = max(max(codes) for codes in grid.values())
+    timeline = range(first, last + 1, rules.STEP)
+    rows = []
+    for cell, info in sorted(cells.items()):
+        off = info["decommissioned_at"]
+        off = rules.parse_utc(off) if off else None
+        codes = "".join(grid.get(cell, {}).get(t, "X" if off and t >= off else ".") for t in timeline)
+        rows.append({"cell": cell, "vendor": info["vendor"], "codes": codes})
+
+    summary = {
+        "clean_readings": total["clean"],
+        "duplicates_dropped": total["duplicates"],
+        "too_late_rows": total["too_late"],
+        "total_gb": round(total["bytes"] / 1e9, 2),
+        "mean_prb": round(total["prb_sum"] / total["prb_count"], 2),
+        "incidents": len(incidents),
+        "unplanned_incidents": sum(not i["planned"] for i in incidents),
+        "sleeping_cells": [s["cell"] for s in sleepers],
+    }
+    return {"summary": summary, "incidents": incidents, "sleeping": sleepers,
+            "map": {"start": first, "step": rules.STEP, "cells": rows}}
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--data", default="data")
+    parser.add_argument("--workers", type=int, default=4)
+    parser.add_argument("--out", default="out/results.json")
+    args = parser.parse_args()
+    if args.workers < 1:
+        parser.error("--workers must be 1 or more")
+    results = run(args.data, args.workers)
+    os.makedirs(os.path.dirname(args.out) or ".", exist_ok=True)
+    with open(args.out, "w") as f:
+        json.dump(results, f)
+    print(json.dumps(results["summary"], indent=2))
+
+
+if __name__ == "__main__":
+    main()
