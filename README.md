@@ -38,7 +38,7 @@ My first runs did not save this state, so I ran the full feed once more after th
 | Total traffic, GB | 65,574.79 | 65,577.66 |
 | Unplanned incidents | 17 | 14 |
 
-The late file has 99 rows: 72 fill gaps and the other 27 repeat readings already held, settled by `ingest_seq`.
+The late file has 99 rows: 72 fill gaps and the other 27 replace readings already held with different values (all have a higher `ingest_seq`).
 
 ## Changing a rule
 
